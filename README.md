@@ -184,3 +184,35 @@ Check against the running service (about 2 minutes; it leaves the model loaded):
 set -a; . ./.env; set +a
 docker run --rm --network logus2k_network -e SPEECH_ADMIN_SECRET -v "$PWD/tests:/t:ro" -v <a 16 kHz mono wav>:/clip.wav:ro --entrypoint python cortex:0.2 /t/release_check.py
 ```
+
+## OpenVINO (a machine without an NVIDIA card)
+
+Whisper can run on OpenVINO instead of PyTorch: on an Intel GPU (the Arc of Core Ultra laptops) or on the CPU of a
+CPU-only server. The NVIDIA machines are not concerned: their image (`stt_server.Dockerfile`, `stt_server:1.0`) has no
+OpenVINO, and without `STT_ENGINE=openvino` the server runs PyTorch as before.
+
+- **Image:** `docker build -f stt_server.ov.Dockerfile -t stt_server:1.0-ov .` (Ubuntu 24.04, Intel's GPU runtime,
+  OpenVINO GenAI 2026.5, PyTorch's CPU build for Silero VAD). Cortex's `deploy/gpu/none.yml` and `gpu/intel.yml` use it.
+- **Model:** Intel's converted Whisper, in `data/models/whisper-large-v3-turbo-int8-ov`:
+  `huggingface-cli download OpenVINO/whisper-large-v3-turbo-int8-ov --local-dir data/models/whisper-large-v3-turbo-int8-ov`.
+  A model converted here with `optimum-cli export openvino` (optimum-intel 2.3, transformers 5.15) decoded only "!!!!".
+- **Settings (environment):**
+  - `STT_ENGINE=openvino` (the image's default): OpenVINO; `torch`: PyTorch.
+  - `STT_OV_DEVICE=GPU` or `CPU` (default `CPU`).
+  - `STT_OV_MODEL`: the model's folder (default `data/models/whisper-large-v3-turbo-int8-ov`).
+- **The GPU under WSL2:** the container needs `--device /dev/dxg -v /usr/lib/wsl:/usr/lib/wsl:ro -e LD_LIBRARY_PATH=/usr/lib/wsl/lib`.
+- **When it cannot load** (no OpenVINO in the image, no model, no device): the log says why and PyTorch serves.
+- **What differs from PyTorch** (`ov_whisper.py`): no token probabilities, so the live path's first-token check on short
+  segments is not made (the RMS gate and the blocklist are); a clip with no language given is detected among `languages`
+  piece by piece, and the language chosen is not reported. Releasing the GPU unloads the pipeline when it runs on the
+  GPU (compiled again on the next request, ~5 s); on the CPU there is nothing to release.
+
+Measured on a Core Ultra 7 268V (Arc 140V, WSL2), two 11.8 s Portuguese clips, the same text as PyTorch:
+
+| Engine | Device | Language given | Language detected |
+|---|---|---|---|
+| PyTorch fp32 | CPU | 7.4-8.9 s | 14.6-15.1 s |
+| OpenVINO int8 | CPU | 3.8-4.4 s | 3.8-4.2 s |
+| OpenVINO int8 | Arc 140V | 0.41 s | 0.43 s |
+
+`tests/engine_check.py` checks either engine against a running server.

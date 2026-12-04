@@ -18,6 +18,11 @@ import torch
 import numpy as np
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 import silero_vad
+# silero_vad's model.py calls torch.set_num_threads(1) when it is imported: process-wide, so Whisper on the CPU (a
+# machine without CUDA: the laptop) decoded on one core of 8 - a 10 s clip took 23 s with its language given, 45 s
+# detected, against 7-8 s on all cores (measured 2026-12-03, Cortex register #784). Torch's own default restored:
+# every core, or STT_TORCH_THREADS.
+torch.set_num_threads(int(os.environ.get("STT_TORCH_THREADS") or os.cpu_count() or 1))
 from concurrent.futures import ThreadPoolExecutor
 import time
 import zlib
@@ -254,6 +259,11 @@ class STTServer:
         self.torch_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
         self.whisper_model = None
         self.processor = None
+        # The engine (ov_whisper.py): "torch" (default - PyTorch, on CUDA when there is one) or "openvino" (an Intel GPU
+        # or a CPU-only machine; STT_OV_DEVICE GPU|CPU, STT_OV_MODEL the converted model). OpenVINO asked but not
+        # there (the default image has no OpenVINO, the model is missing): PyTorch, said in the log - never no engine.
+        self.engine = (os.environ.get("STT_ENGINE") or "torch").strip().lower()
+        self.ov = None
         self.vad_model = None
         self.clip_vad_model = None
         self.thread_pool = None
@@ -599,8 +609,30 @@ class STTServer:
             return await loop.run_in_executor(self.thread_pool, self._transcribe_clip_sync, pcm, language, prompt, words, allowed)
 
 
+    def _load_openvino(self) -> bool:
+        """STT_ENGINE=openvino: the OpenVINO engine loaded (True), or why not, said (False: PyTorch serves)."""
+        model = os.environ.get("STT_OV_MODEL") or "data/models/whisper-large-v3-turbo-int8-ov"
+        device = os.environ.get("STT_OV_DEVICE") or "CPU"
+        try:
+            from ov_whisper import OvWhisper
+            self.ov = OvWhisper(model, device)
+            return True
+        except Exception as e:  # noqa: BLE001 - no OpenVINO in the image, no model, no device: PyTorch instead
+            print(f"⚠️ STT_ENGINE=openvino but the OpenVINO engine cannot load ({type(e).__name__}: {e}); "
+                  f"PyTorch serves instead", flush=True)
+            self.ov = None
+            self.engine = "torch"
+            return False
+
     async def initialize(self):
         """Load models and initialize components."""
+        if self.engine == "openvino" and self._load_openvino():
+            # Whisper is OpenVINO's: PyTorch's is not loaded (3.7 GB of host memory on the CPU); Silero VAD still runs
+            # on PyTorch
+            self.vad_model = silero_vad.load_silero_vad()
+            self.thread_pool = ThreadPoolExecutor(max_workers=self.max_workers)
+            print("✅ Models loaded successfully (OpenVINO)")
+            return
         print("🔄 Loading Whisper model...")
         
         # Load Whisper
@@ -625,7 +657,10 @@ class STTServer:
     def _to_gpu(self) -> float:
         """Called with gpu_lock held: the released model back on the GPU; the seconds it took."""
         t = time.time()
-        self.whisper_model.to(self.device)
+        if self.ov is not None:
+            self.ov.load()
+        else:
+            self.whisper_model.to(self.device)
         self.model_state = "loaded"
         return time.time() - t
 
@@ -654,6 +689,17 @@ class STTServer:
         if not self.gpu_lock.acquire(timeout=60):
             return {"ok": False, "error": "a decode held the GPU for over 60 s", **self.state()}
         restart = False
+        if self.ov is not None:
+            try:
+                if self.ov.device != "CPU" and self.model_state == "loaded":
+                    self.ov.unload()                 # the pipeline's memory, the card's included; compiled again on use
+                    self.model_state = "released"
+                self.lease = {"until": time.time() + minutes * 60, "reason": str(reason)[:100], "by": str(by)[:60]}
+            finally:
+                self.gpu_lock.release()
+            print(f"🎛️ GPU released for {self.lease['by'] or '?'} ({self.lease['reason'] or 'no reason'}), {minutes:g} min "
+                  f"(OpenVINO on {self.ov.device}: {'unloaded' if self.model_state == 'released' else 'nothing on a GPU'})", flush=True)
+            return {"ok": True, "freed_mib": 0, **self.state()}
         try:
             before = torch.cuda.memory_reserved() if self.device == "cuda" else 0
             if self.device == "cuda" and torch.cuda.is_initialized() and not self.client_transcribers:
@@ -690,7 +736,8 @@ class STTServer:
 
     def state(self) -> dict:
         until = self.lease["until"]
-        return {"state": self.model_state, "device": self.device,
+        return {"state": self.model_state, "device": f"openvino:{self.ov.device}" if self.ov is not None else self.device,
+                "engine": "openvino" if self.ov is not None else "torch",
                 "lease": {**self.lease, "until": until, "seconds_left": max(0, round(until - time.time())) if until else None},
                 "gpu_mib": torch.cuda.memory_reserved() // 2**20 if self.device == "cuda" else 0}
 
@@ -799,6 +846,17 @@ class STTServer:
                     flush=True,
                 )
                 return ""
+
+            if self.ov is not None:
+                # OpenVINO: the same greedy decode, the language detected; no token probabilities, so the first-token
+                # check below is not made (ov_whisper.py) - the RMS gate above and the blocklist below are
+                with self.gpu_lock:
+                    self._on_gpu()
+                    text, _ = self.ov.decode(audio_segment.astype(np.float32), None, max_new_tokens=200)
+                if text and duration_s < SHORT_AUDIO_DURATION_S and _normalize_for_blocklist(text) in HALLUCINATION_BLOCKLIST:
+                    print(f"🚫 BLOCKLIST_REJECT text={text!r} dur={duration_s:.2f}s", flush=True)
+                    return ""
+                return text
 
             inputs = self.processor(audio_segment, sampling_rate=self.sample_rate, return_tensors="pt") # type: ignore
 
@@ -998,11 +1056,15 @@ class STTServer:
             if 20.0 * math.log10(rms + 1e-12) < MIN_AUDIO_RMS_DBFS:
                 return {"text": "", "rejected": "silence"}
             texts, segments = [], []
+            if self.ov is not None and prompt and self.ov.prompt_tokens(prompt) > CLIP_MAX_PROMPT_TOKENS:
+                raise ValueError(f"prompt is {self.ov.prompt_tokens(prompt)} tokens; at most {CLIP_MAX_PROMPT_TOKENS}")
             for offset, piece in self._clip_pieces(pcm):
                 seconds = len(piece) / self.sample_rate
-                inputs = self.processor(piece, sampling_rate=self.sample_rate, return_tensors="pt",  # type: ignore
-                                        return_attention_mask=words)
-                if language is None and allowed:          # once, on the clip's first piece; the rest in that language
+                inputs = None
+                if self.ov is None:
+                    inputs = self.processor(piece, sampling_rate=self.sample_rate, return_tensors="pt",  # type: ignore
+                                            return_attention_mask=words)
+                if language is None and allowed and self.ov is None:   # once, on the clip's first piece; the rest in that language
                     with self.gpu_lock:
                         self._on_gpu()
                         language = self._detect_among(inputs["input_features"].to(self.device, dtype=self.torch_dtype), allowed)
@@ -1010,10 +1072,16 @@ class STTServer:
                 for temperature in CLIP_TEMPERATURES:
                     with self.gpu_lock:          # one decode on the GPU at a time (gpu_lock)
                         self._on_gpu()
-                        features = inputs["input_features"].to(self.device, dtype=self.torch_dtype)
-                        mask = inputs["attention_mask"].to(self.device) if words else None
-                        text = self._decode_piece(features, language, temperature, prompt, attention_mask=mask)
-                    if words:
+                        if self.ov is not None:
+                            # OpenVINO: each piece detected among `allowed` when no language is given (the pipeline
+                            # does not report the one it chose, so the clip's first piece cannot fix it for the rest)
+                            text, piece_words = self.ov.decode(piece.astype(np.float32), language, temperature, prompt,
+                                                               words=words, allowed=allowed)
+                        else:
+                            features = inputs["input_features"].to(self.device, dtype=self.torch_dtype)
+                            mask = inputs["attention_mask"].to(self.device) if words else None
+                            text = self._decode_piece(features, language, temperature, prompt, attention_mask=mask)
+                    if words and self.ov is None:
                         text, piece_words = text
                     raw = text.encode("utf-8")
                     ratio = len(raw) / max(1, len(zlib.compress(raw)))
@@ -1285,7 +1353,7 @@ class STTServer:
     
     async def start(self):
         """Start the server."""
-        if not self.whisper_model:
+        if not self.whisper_model and not self.ov:
             await self.initialize()
         
         print(f"🟢 Server listening on {self.host}:{self.port}")
