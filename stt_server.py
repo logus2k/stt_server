@@ -195,6 +195,9 @@ LIVE_MIN_SPEECH_SEC = 1.0
 LIVE_CUT_QUIET_SEC = 0.3
 LIVE_CUT_SEARCH_SEC = 4.0
 
+# seconds kept around the speech Silero VAD finds when a clip is cut to it (OpenVINO engine; _speech_only)
+CLIP_SPEECH_PAD = 0.3
+
 # `transcribe`'s optional prompt (e.g. a vocabulary of names): Whisper was trained with at
 # most 224 prompt tokens, and prompt + transcript share the decoder's 448 positions.
 CLIP_MAX_PROMPT_TOKENS = 200
@@ -1056,6 +1059,15 @@ class STTServer:
             if 20.0 * math.log10(rms + 1e-12) < MIN_AUDIO_RMS_DBFS:
                 return {"text": "", "rejected": "silence"}
             texts, segments = [], []
+            # OpenVINO: the clip cut to its speech (Silero VAD, CLIP_SPEECH_PAD on each side) before Whisper sees it, the
+            # times given back from the clip's start (lead): a 2 s question sent with 17 s of a quiet room after it came
+            # back as the question repeated until the limit, at every temperature, and was rejected (Cortex register
+            # #789, 2026-12-04). The PyTorch engine decodes the clip as it is, as before.
+            lead, received = 0, pcm
+            if self.ov is not None:
+                pcm, lead = self._speech_only(pcm)
+                if pcm is None:
+                    return {"text": "", "rejected": "silence"}
             if self.ov is not None and prompt and self.ov.prompt_tokens(prompt) > CLIP_MAX_PROMPT_TOKENS:
                 raise ValueError(f"prompt is {self.ov.prompt_tokens(prompt)} tokens; at most {CLIP_MAX_PROMPT_TOKENS}")
             for offset, piece in self._clip_pieces(pcm):
@@ -1089,15 +1101,16 @@ class STTServer:
                         break
                 else:
                     print(f"🔁 CLIP_REJECT repetition dur={seconds:.1f}s text={text[:80]!r}", flush=True)
+                    self._keep_rejected(received, "repetition", text)
                     if words:       # with words (a long recording in parts): only this piece is lost
-                        at = offset / self.sample_rate
+                        at = (offset + lead) / self.sample_rate
                         segments.append({"start": round(at, 3), "end": round(at + seconds, 3), "text": "",
                                          "words": [], "rejected": "repetition"})
                         continue
                     return {"text": "", "rejected": "repetition"}
                 texts.append(text)
                 if words:
-                    at = offset / self.sample_rate
+                    at = (offset + lead) / self.sample_rate
                     segments.append({"start": round(at, 3), "end": round(at + seconds, 3), "text": text,
                                      "words": [[w, round(a + at, 3), round(b + at, 3)] for w, a, b in piece_words]})
             out = {"text": " ".join(t for t in texts if t), "rejected": None}
@@ -1111,6 +1124,43 @@ class STTServer:
             return {"text": "", "rejected": f"error: {e}"}
         finally:
             self._log_thread_usage("end", "(clip)")
+
+    def _speech_only(self, pcm: np.ndarray):
+        """(the clip from its first speech to its last, CLIP_SPEECH_PAD seconds kept on each side; the samples cut from its
+        start) - (None, 0) when Silero VAD finds no speech in it. Its own Silero instance, as _clip_pieces."""
+        if self.clip_vad_model is None:
+            self.clip_vad_model = silero_vad.load_silero_vad()
+        spans = silero_vad.get_speech_timestamps(torch.from_numpy(np.ascontiguousarray(pcm, dtype=np.float32)),
+                                                 self.clip_vad_model, sampling_rate=self.sample_rate,
+                                                 threshold=self.vad_threshold)
+        if not spans:
+            print(f"🔇 CLIP_NO_SPEECH dur={len(pcm) / self.sample_rate:.1f}s", flush=True)
+            return None, 0
+        pad = int(CLIP_SPEECH_PAD * self.sample_rate)
+        a, b = max(0, spans[0]["start"] - pad), min(len(pcm), spans[-1]["end"] + pad)
+        if b - a < len(pcm):
+            print(f"✂️ CLIP_SPEECH {a / self.sample_rate:.1f}-{b / self.sample_rate:.1f}s of {len(pcm) / self.sample_rate:.1f}s", flush=True)
+        return pcm[a:b], a
+
+    def _keep_rejected(self, pcm: np.ndarray, why: str, text: str) -> None:
+        """STT_KEEP_REJECTED=<folder>: a rejected clip's audio kept there (16 kHz mono WAV) with what was decoded, to replay
+        the exact request (Cortex register #789: a spoken question rejected as repetition, not reproduced with synthetic
+        audio). Unset: nothing kept."""
+        folder = os.environ.get("STT_KEEP_REJECTED")
+        if not folder:
+            return
+        try:
+            import wave
+            os.makedirs(folder, exist_ok=True)
+            stem = os.path.join(folder, f"{time.strftime('%Y%m%d-%H%M%S')}-{why}")
+            with wave.open(stem + ".wav", "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(self.sample_rate)
+                w.writeframes((np.clip(pcm, -1, 1) * 32767).astype(np.int16).tobytes())
+            with open(stem + ".txt", "w", encoding="utf-8") as f:
+                f.write(text + "\n")
+            print(f"💾 rejected clip kept: {stem}.wav", flush=True)
+        except Exception as e:  # noqa: BLE001 - a diagnostic: never in the way of an answer
+            print(f"⚠️ could not keep the rejected clip: {e}", flush=True)
 
     def _transcribe_live_clip_sync(self, pcm: np.ndarray, language: Optional[str]) -> dict:
         """A live segment of an opt-in sender: raised to a speaking level, then the clip decoder."""
