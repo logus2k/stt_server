@@ -20,8 +20,12 @@ RUN python3 -m venv /venv \
  && /venv/bin/pip install --no-cache-dir transformers==4.57.0 tokenizers==0.22.1 safetensors==0.6.2 numpy==2.2.6 \
       silero-vad==6.0.0 onnxruntime==1.23.1 python-socketio==5.14.1 python-engineio==4.12.3 uvicorn==0.37.0 \
       openvino-genai==2026.5.0.0 torch==2.8.0 torchaudio==2.8.0
+# Nano (STT_MODEL=nano, nano_cpp.py) on the CPU: transcribe.cpp's PyPI wheel with its own CPU library (one per
+# processor generation, the best loaded at start). Its Vulkan module finds no libvulkan here and stays unloaded: under
+# WSL the Arc is reached only through Mesa's experimental dzn driver, measured no faster than the CPU (2026-12-08)
+RUN /venv/bin/pip install --no-cache-dir transcribe-cpp==0.6.0 transcribe-cpp-native==0.6.0
 ENV PATH=/venv/bin:$PATH STT_ENGINE=openvino
 WORKDIR /stt_server
-COPY stt_server.py ov_whisper.py /stt_server/
+COPY stt_server.py ov_whisper.py nano_cpp.py /stt_server/
 EXPOSE 2700
 CMD ["python", "-u", "stt_server.py"]
