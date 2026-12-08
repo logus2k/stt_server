@@ -880,9 +880,28 @@ class STTServer:
                 "engine": engine,
                 # the model that serves and where ("gpu" | "cpu"), and what else this image can serve here (/admin/engine)
                 "model": self.model_name, "on": on, "choices": self.choices(),
+                # what a status page names: the model's file or folder, and the runtime with its version
+                "file": self._model_file(), "runtime": self._runtime(engine),
                 "lease": {**self.lease, "until": until, "seconds_left": max(0, round(until - time.time())) if until else None},
                 # PyTorch's own count: 0 for the other engines, which do not report theirs
                 "gpu_mib": torch.cuda.memory_reserved() // 2**20 if self.ext is None and self.device == "cuda" else 0}
+
+    def _model_file(self) -> str:
+        """The name of what is loaded: Nano's GGUF file, else the Whisper folder (PyTorch's or OpenVINO's)."""
+        path = getattr(self.ext, "path", None) or getattr(self.ext, "model_dir", None) or self.model_path
+        return os.path.basename(str(path).rstrip("/"))
+
+    @staticmethod
+    def _runtime(engine: str) -> dict:
+        """{name, version} of what runs the model: transcribe.cpp, OpenVINO GenAI or PyTorch (with Transformers)."""
+        from importlib import metadata
+        name, package = {"transcribe.cpp": ("transcribe.cpp", "transcribe-cpp"),
+                         "openvino": ("OpenVINO GenAI", "openvino-genai")}.get(engine, ("PyTorch", "torch"))
+        try:
+            version = metadata.version(package)
+        except Exception:  # noqa: BLE001 - a detail of the state
+            version = ""
+        return {"name": name, "version": version}
 
     async def _lease_watch(self) -> None:
         """A lapsed lease brings the model back (a caller that died never leaves it away)."""
