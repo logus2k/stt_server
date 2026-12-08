@@ -23,7 +23,7 @@ import silero_vad
 # detected, against 7-8 s on all cores (measured 2026-12-03, Cortex register #784). So PyTorch's Whisper on a CPU gets
 # every core back (initialize), or STT_TORCH_THREADS says how many. Only then: with every core, Silero VAD itself is
 # 8 times slower - 1.4-2.2 s for a 44 s clip on 20 threads against 0.2 s on one (measured 2026-12-08, Cortex register
-# #821) - and the live path runs it on the event loop every 0.15 s: a live session's connection was lost after 10 s.
+# #823) - and the live path runs it on the event loop every 0.15 s: a live session's connection was lost after 10 s.
 # With Whisper on the card, on OpenVINO, or Nano, PyTorch runs nothing but Silero, which keeps its one thread.
 if os.environ.get("STT_TORCH_THREADS"):
     torch.set_num_threads(int(os.environ["STT_TORCH_THREADS"]))
@@ -284,6 +284,7 @@ class STTServer:
         self._choices = None                   # choices(): what this image can serve here
         self.vad_model = None
         self.clip_vad_model = None
+        self.vad_onnx = False               # Silero on the ONNX runtime: PyTorch's Whisper on a CPU only (initialize)
         self.thread_pool = None
         # One decode on the GPU at a time. The worker threads share one compiled Whisper (torch.compile
         # "reduce-overhead": CUDA graphs), which is not safe to run from two threads at once: overlapping
@@ -303,7 +304,7 @@ class STTServer:
         # register #468), which moving the model to the host could not give back. A request, /admin/load or the
         # lapse brings it to the GPU (_to_gpu).
         until = float(os.environ.pop("STT_LEASE_UNTIL", "0") or 0)
-        self.start_released = until > time.time() and self.device == "cuda" and self.want_model != "nano"
+        self.start_released = until > time.time() and self.device == "cuda"     # Nano on the card too (_load_nano)
         if self.start_released:
             self.model_state = "released"
             self.lease = {"until": until, "reason": os.environ.pop("STT_LEASE_REASON", ""), "by": os.environ.pop("STT_LEASE_BY", "")}
@@ -697,8 +698,12 @@ class STTServer:
             ("gpu" if self._nano_why_not("gpu") is None else "cpu")
         try:
             from nano_cpp import NanoCpp
-            self.ext = NanoCpp(self._nano_file(device), device, int(os.environ.get("STT_THREADS") or 0))
+            # started again by a lease's release: nothing loaded, nothing opened on the card, until it is asked for
+            away = self.start_released and device == "gpu"
+            self.ext = NanoCpp(self._nano_file(device), device, int(os.environ.get("STT_THREADS") or 0), load=not away)
             self.model_name = "nano"
+            if self.start_released and not away:        # on the CPU: there is nothing to keep off a card
+                self.model_state, self.start_released = "loaded", False
             return True
         except Exception as e:  # noqa: BLE001 - no transcribe.cpp in the image, no file, no card: Whisper instead
             print(f"⚠️ STT_MODEL=nano on the {device} but Nano cannot load ({type(e).__name__}: {e}); "
@@ -721,7 +726,7 @@ class STTServer:
         os.environ.update(STT_MODEL=model, STT_DEVICE=device)
         for k in ("STT_LEASE_UNTIL", "STT_LEASE_REASON", "STT_LEASE_BY"):
             os.environ.pop(k, None)
-        threading.Thread(target=self._reexec, daemon=True).start()
+        threading.Thread(target=self._reexec, args=("another model or device",), daemon=True).start()
         print(f"🔀 engine: {now['model']} on the {now['on']} -> {model} on the {device}; the process starts again", flush=True)
         return {"ok": True, "restarting": True, **now, "next": {"model": model, "device": device}}
 
@@ -762,8 +767,12 @@ class STTServer:
         
         self.processor = AutoProcessor.from_pretrained(self.model_path)
         
-        # Load Silero VAD
-        self.vad_model = silero_vad.load_silero_vad()
+        # Load Silero VAD. With PyTorch's Whisper on a CPU, PyTorch has every core (the import's note) and Silero on
+        # PyTorch is then too slow for the live path - the session's socket was lost and the engine check hung
+        # (measured 2026-12-08, Cortex register #823): Silero runs on the ONNX runtime there, which PyTorch's threads
+        # do not touch (the same speech spans on three recordings, in half the time; the clip path too)
+        self.vad_onnx = self.device == "cpu"
+        self.vad_model = silero_vad.load_silero_vad(onnx=self.vad_onnx)
         
         # Create thread pool
         self.thread_pool = ThreadPoolExecutor(max_workers=self.max_workers)
@@ -788,13 +797,13 @@ class STTServer:
             print(f"🎛️ GPU: model back on the GPU for a request ({dt:.2f} s); "
                   f"lease of {self.lease['by'] or '?'} still open until it is renewed or lapses", flush=True)
 
-    def _reexec(self) -> None:
+    def _reexec(self, why: str = "GPU lease, without the GPU") -> None:
         """The process started again in its place (same pid, same command), the lease in its environment: it comes up
         with Whisper in host memory and no context on the card. Holds gpu_lock from the release on, so no decode starts
         meanwhile; waits a moment for the release's answer to reach the caller."""
         self.gpu_lock.acquire()
         time.sleep(0.5)
-        print("🎛️ GPU lease: the process starts again without the GPU", flush=True)
+        print(f"🔁 the process starts again ({why})", flush=True)
         os.execv(sys.executable, list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv]))
 
     def release_gpu(self, reason: str, minutes: float, by: str) -> dict:
@@ -808,6 +817,18 @@ class STTServer:
         restart = False
         if self.ext is not None:
             try:
+                # Nano on the card and no live session: the process starts again, as below for PyTorch - unloading
+                # gives back the model's ~500 MiB and leaves the CUDA context's ~400 (measured 2026-12-08, nano_cpp.py)
+                if self.model_name == "nano" and self.ext.device == "GPU" and self.model_state == "loaded" \
+                        and not self.client_transcribers:
+                    self.lease = {"until": time.time() + minutes * 60, "reason": str(reason)[:100], "by": str(by)[:60]}
+                    os.environ.update(STT_LEASE_UNTIL=str(self.lease["until"]), STT_LEASE_REASON=self.lease["reason"],
+                                      STT_LEASE_BY=self.lease["by"])
+                    self.model_state = "released"
+                    threading.Thread(target=self._reexec, daemon=True).start()
+                    print(f"🎛️ GPU released for {self.lease['by'] or '?'} ({self.lease['reason'] or 'no reason'}), "
+                          f"{minutes:g} min: Nano and its context given back, the process starts again", flush=True)
+                    return {"ok": True, "freed_mib": 0, "restarting": True, **self.state()}
                 if self.ext.device != "CPU" and self.model_state == "loaded":
                     self.ext.unload()                 # the pipeline's memory, the card's included; compiled again on use
                     self.model_state = "released"
@@ -1091,7 +1112,7 @@ class STTServer:
         if len(pcm) <= limit:
             return [(0, pcm)]
         if self.clip_vad_model is None:     # its own instance: the live path uses vad_model on the event loop
-            self.clip_vad_model = silero_vad.load_silero_vad()
+            self.clip_vad_model = silero_vad.load_silero_vad(onnx=self.vad_onnx)
         spans = silero_vad.get_speech_timestamps(torch.from_numpy(pcm), self.clip_vad_model,
                                                  sampling_rate=self.sample_rate, threshold=self.vad_threshold)
         if not spans:
@@ -1257,7 +1278,7 @@ class STTServer:
         """(the clip from its first speech to its last, CLIP_SPEECH_PAD seconds kept on each side; the samples cut from its
         start) - (None, 0) when Silero VAD finds no speech in it. Its own Silero instance, as _clip_pieces."""
         if self.clip_vad_model is None:
-            self.clip_vad_model = silero_vad.load_silero_vad()
+            self.clip_vad_model = silero_vad.load_silero_vad(onnx=self.vad_onnx)
         spans = silero_vad.get_speech_timestamps(torch.from_numpy(np.ascontiguousarray(pcm, dtype=np.float32)),
                                                  self.clip_vad_model, sampling_rate=self.sample_rate,
                                                  threshold=self.vad_threshold)

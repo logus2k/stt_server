@@ -171,7 +171,8 @@ Since 2026-11-17 (Cortex register #468) a release with the model on the card **s
 | --- | --- |
 | `POST /admin/release` `{"reason", "minutes", "by"}` | waits for the work in flight, gives the model's memory and the context back (the process starts again; see above), answers `{state, freed_mib, restarting, lease, gpu_mib}` |
 | `POST /admin/load` | the model back now; the lease closed |
-| `GET /admin/state` | `{state: loaded\|released, lease: {until, reason, by, seconds_left}, gpu_mib}` |
+| `GET /admin/state` | `{state: loaded\|released, lease: {until, reason, by, seconds_left}, gpu_mib, model, on, engine, choices}` |
+| `POST /admin/engine` `{"model", "device"}` | another model or device (see "Model and device") |
 
 Every route needs the header `X-Admin-Secret` equal to `SPEECH_ADMIN_SECRET`, which `docker-compose.yml` reads
 from `./.env` (git-ignored; generate one with `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`).
@@ -184,6 +185,41 @@ Check against the running service (about 2 minutes; it leaves the model loaded):
 set -a; . ./.env; set +a
 docker run --rm --network logus2k_network -e SPEECH_ADMIN_SECRET -v "$PWD/tests:/t:ro" -v <a 16 kHz mono wav>:/clip.wav:ro --entrypoint python cortex:0.2 /t/release_check.py
 ```
+
+## Model and device
+
+The service serves one of two models, on the card or on the CPU:
+
+| `STT_MODEL` | What | `STT_DEVICE=gpu` | `STT_DEVICE=cpu` |
+| --- | --- | --- | --- |
+| `nano` (the default in `docker-compose.yml`) | Cohere Transcribe 2 Nano on [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) 0.6.0 (`nano_cpp.py`) | NVIDIA card (CUDA), the 8-bit file | the 4-bit file |
+| `whisper` | Whisper large-v3-turbo | PyTorch on an NVIDIA card; OpenVINO on an Intel GPU (the `-ov` image) | PyTorch, or OpenVINO in the `-ov` image |
+
+- **At start:** `STT_MODEL` and `STT_DEVICE` (unset: Whisper, and the card when there is one). A choice that cannot
+  load (no transcribe.cpp in the image, no model file, no card) is said in the log and Whisper serves.
+- **While running:** `POST /admin/engine {"model", "device", "force"?}` (the admin secret, as below). The process starts
+  again in its place with the choice (about 5 s; connected sockets are dropped and their clients reconnect). Answers
+  `{ok, restarting}`; `409 {busy: true}` while audio is being transcribed or was received in the last 5 s, unless
+  `force`; `400` for a choice this image cannot serve here. A restart of the *container* comes back to its environment:
+  Cortex keeps the administrator's choice (Settings > Recordings > Speech recognition model) and asks again.
+- **What can be chosen here:** `GET /admin/state` answers `model`, `on` (`gpu` | `cpu`), `engine` (`torch` |
+  `openvino` | `transcribe.cpp`) and `choices: {available: [{model, device}], unavailable: {"nano/gpu": why}}`.
+- **Nano's files:** `data/models/cohere-transcribe-2.0-nano-gguf/cohere-transcribe-2.0-nano-Q8_0.gguf` (card) and
+  `...-Q4_K_M.gguf` (CPU); `STT_NANO_DIR`, `STT_NANO_FILE_GPU`, `STT_NANO_FILE_CPU` name others.
+- **Nano's CPU threads:** `STT_THREADS` (0: the runtime chooses). On a laptop with 4 fast and 4 slow cores, 4 was
+  faster than 8. On a busy machine a fixed 4 held up better than the runtime's choice (a 44 s clip in 4.5 s against
+  11-12 s with ten other cores at work, 2026-12-08); idle, both take 1.3-1.7 s.
+- **The image** (`stt_server.Dockerfile`) builds transcribe.cpp with CUDA (about 10 minutes the first time) because the
+  published CUDA package is empty at 0.6.0. Started without a card, the container loads the binding's CPU library.
+- **What differs with Nano:** no prompt or vocabulary (ignored); a clip with no language given is read in the language
+  the model hears and none is reported; one decode per piece (the decode is the same at any temperature). On some
+  recordings of a poem read aloud it writes the words right and leaves most punctuation out (`nano_cpp.py`).
+- **Voice detection's threads:** Silero VAD keeps PyTorch's one thread unless PyTorch's Whisper runs on a CPU (then
+  every core, or `STT_TORCH_THREADS`): with every core Silero was 8 times slower and a live session lost its socket.
+
+Measured on an RTX 4090 with a 44 s Portuguese recording (`tests/engine_check.py`, 2026-12-08): Nano on the card
+0.8-1.2 s and ~900 MiB of the card (Whisper: 0.9-1.7 s, 4.7-5.1 GiB while decoding); Nano on the CPU 1.3-1.7 s.
+A release (below) gives all of Nano's memory on the card back, its context included: the process starts again.
 
 ## OpenVINO (a machine without an NVIDIA card)
 

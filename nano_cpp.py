@@ -24,9 +24,14 @@ The repetition the runtime's own guard stops is returned as far as it went; stt_
 
 Punctuation: on some recordings of a poem read aloud the model writes the words right and leaves the commas and full
 stops out (2-4 marks in 100 words where 14-18 are due), and which recordings changes with a few tenths of a second
-at the audio's start. Measured 2026-12-08 on four such recordings (Cortex register #823): the same with the PyTorch
+at the audio's start. Measured 2026-12-08 on four such recordings (Cortex register #824): the same with the PyTorch
 model, with the audio whole or cut to its speech with any pad, louder or quieter, the language given or not; the
 model has no punctuation switch (`supports("pnc")` False). Conversations and a 10-minute talk kept theirs in every cut.
+
+The card's memory (measured 2026-12-08, RTX 4090, the 8-bit file): ~900 MiB with the model loaded, up to ~980 while
+decoding; unload() gives back the model's ~500 and leaves the CUDA context's ~400, which only the process ending
+gives back - stt_server starts its process again for a lease (as for PyTorch's Whisper). Asking whether a card
+answers (available) opens nothing on it.
 
 The library: TRANSCRIBE_LIBRARY names the CUDA build, which needs the NVIDIA driver's libcuda to load at all; in a
 container started without a card the binding is loaded again with the CPU library of its own package.
@@ -75,7 +80,9 @@ def available(device: str) -> str | None:
 class NanoCpp:
     sampling = False                    # one greedy decode: a higher temperature changes nothing
 
-    def __init__(self, model_file: str, device: str = "cpu", threads: int = 0):
+    def __init__(self, model_file: str, device: str = "cpu", threads: int = 0, load: bool = True):
+        """load False: nothing read and nothing opened on the card until load() or the first decode (stt_server
+        started again by a lease's release)."""
         _binding()                      # raises here when the image has no transcribe.cpp (stt_server falls back)
         if not os.path.isfile(model_file):
             raise FileNotFoundError(f"no Nano model file {model_file}")
@@ -89,7 +96,8 @@ class NanoCpp:
         self.session = None
         self.languages: set = set()
         self._lock = threading.Lock()
-        self.load()
+        if load:
+            self.load()
 
     @property
     def loaded(self) -> bool:
