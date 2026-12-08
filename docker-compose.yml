@@ -10,6 +10,12 @@ services:
     environment:
       # the admin routes (README "Releasing the GPU"); unset = none. Kept in ./.env (git-ignored)
       - SPEECH_ADMIN_SECRET=${SPEECH_ADMIN_SECRET:-}
+      # the model and where it runs at start (README "Model and device"): nano | whisper, gpu | cpu. Cortex's
+      # Settings change both while it runs; a restart of the container comes back to these
+      - STT_MODEL=${STT_MODEL:-nano}
+      - STT_DEVICE=${STT_DEVICE:-gpu}
+      # Nano on a CPU: its threads (0: as many as the runtime chooses)
+      - STT_THREADS=${STT_THREADS:-0}
     deploy:
       resources:
         reservations:

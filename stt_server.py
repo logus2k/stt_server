@@ -20,9 +20,13 @@ from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 import silero_vad
 # silero_vad's model.py calls torch.set_num_threads(1) when it is imported: process-wide, so Whisper on the CPU (a
 # machine without CUDA: the laptop) decoded on one core of 8 - a 10 s clip took 23 s with its language given, 45 s
-# detected, against 7-8 s on all cores (measured 2026-12-03, Cortex register #784). Torch's own default restored:
-# every core, or STT_TORCH_THREADS.
-torch.set_num_threads(int(os.environ.get("STT_TORCH_THREADS") or os.cpu_count() or 1))
+# detected, against 7-8 s on all cores (measured 2026-12-03, Cortex register #784). So PyTorch's Whisper on a CPU gets
+# every core back (initialize), or STT_TORCH_THREADS says how many. Only then: with every core, Silero VAD itself is
+# 8 times slower - 1.4-2.2 s for a 44 s clip on 20 threads against 0.2 s on one (measured 2026-12-08, Cortex register
+# #821) - and the live path runs it on the event loop every 0.15 s: a live session's connection was lost after 10 s.
+# With Whisper on the card, on OpenVINO, or Nano, PyTorch runs nothing but Silero, which keeps its one thread.
+if os.environ.get("STT_TORCH_THREADS"):
+    torch.set_num_threads(int(os.environ["STT_TORCH_THREADS"]))
 from concurrent.futures import ThreadPoolExecutor
 import time
 import zlib
@@ -258,15 +262,26 @@ class STTServer:
         self.enable_logging = enable_logging
         
         # Initialize components
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.torch_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+        # The model and where it runs (README "Model and device"): STT_MODEL nano | whisper (unset: whisper) and
+        # STT_DEVICE gpu | cpu (unset: the GPU when the engine has one). Cortex's Settings change both while it runs
+        # (/admin/engine). What was asked but cannot be served here (no transcribe.cpp in the image, no model file, no
+        # card) falls back to Whisper, said in the log - never no engine.
+        self.want_model = (os.environ.get("STT_MODEL") or "whisper").strip().lower()
+        self.want_device = (os.environ.get("STT_DEVICE") or "").strip().lower()
+        self.model_name = "whisper"            # what serves, once initialize() has loaded it
+        on_cuda = torch.cuda.is_available() and self.want_device != "cpu"
+        self.device = "cuda" if on_cuda else "cpu"
+        self.torch_dtype = torch.float16 if on_cuda else torch.float32
         self.whisper_model = None
         self.processor = None
-        # The engine (ov_whisper.py): "torch" (default - PyTorch, on CUDA when there is one) or "openvino" (an Intel GPU
-        # or a CPU-only machine; STT_OV_DEVICE GPU|CPU, STT_OV_MODEL the converted model). OpenVINO asked but not
-        # there (the default image has no OpenVINO, the model is missing): PyTorch, said in the log - never no engine.
+        # Whisper's engine (ov_whisper.py): "torch" (default - PyTorch, on CUDA when there is one) or "openvino" (an
+        # Intel GPU or a CPU-only machine; STT_OV_DEVICE GPU|CPU, STT_OV_MODEL the converted model). OpenVINO asked but
+        # not there (the default image has no OpenVINO, the model is missing): PyTorch, said in the log.
         self.engine = (os.environ.get("STT_ENGINE") or "torch").strip().lower()
-        self.ov = None
+        # the engine that is not PyTorch's Whisper, when one serves: OpenVINO's Whisper (ov_whisper.py) or Nano on
+        # transcribe.cpp (nano_cpp.py) - the same contract, decode(pcm, language, temperature, prompt, words, allowed)
+        self.ext = None
+        self._choices = None                   # choices(): what this image can serve here
         self.vad_model = None
         self.clip_vad_model = None
         self.thread_pool = None
@@ -288,7 +303,7 @@ class STTServer:
         # register #468), which moving the model to the host could not give back. A request, /admin/load or the
         # lapse brings it to the GPU (_to_gpu).
         until = float(os.environ.pop("STT_LEASE_UNTIL", "0") or 0)
-        self.start_released = until > time.time() and self.device == "cuda"
+        self.start_released = until > time.time() and self.device == "cuda" and self.want_model != "nano"
         if self.start_released:
             self.model_state = "released"
             self.lease = {"until": until, "reason": os.environ.pop("STT_LEASE_REASON", ""), "by": os.environ.pop("STT_LEASE_BY", "")}
@@ -615,20 +630,117 @@ class STTServer:
     def _load_openvino(self) -> bool:
         """STT_ENGINE=openvino: the OpenVINO engine loaded (True), or why not, said (False: PyTorch serves)."""
         model = os.environ.get("STT_OV_MODEL") or "data/models/whisper-large-v3-turbo-int8-ov"
-        device = os.environ.get("STT_OV_DEVICE") or "CPU"
+        # STT_DEVICE (the choice Cortex's Settings send) before STT_OV_DEVICE (the image's own default)
+        device = {"gpu": "GPU", "cpu": "CPU"}.get(self.want_device) or os.environ.get("STT_OV_DEVICE") or "CPU"
         try:
             from ov_whisper import OvWhisper
-            self.ov = OvWhisper(model, device)
+            self.ext = OvWhisper(model, device)
             return True
         except Exception as e:  # noqa: BLE001 - no OpenVINO in the image, no model, no device: PyTorch instead
             print(f"⚠️ STT_ENGINE=openvino but the OpenVINO engine cannot load ({type(e).__name__}: {e}); "
                   f"PyTorch serves instead", flush=True)
-            self.ov = None
+            self.ext = None
             self.engine = "torch"
             return False
 
+    # ── the model and the device (README "Model and device") ──────────────────────────────────────────────
+    def _nano_file(self, device: str) -> str:
+        """Nano's GGUF file for a device: 8-bit weights on the card, 4-bit on a CPU (nano_cpp.py, measured)."""
+        folder = os.environ.get("STT_NANO_DIR") or "data/models/cohere-transcribe-2.0-nano-gguf"
+        name = (os.environ.get("STT_NANO_FILE_GPU") or "cohere-transcribe-2.0-nano-Q8_0.gguf") if device == "gpu" \
+            else (os.environ.get("STT_NANO_FILE_CPU") or "cohere-transcribe-2.0-nano-Q4_K_M.gguf")
+        return os.path.join(folder, name)
+
+    def _nano_why_not(self, device: str) -> Optional[str]:
+        """None when Nano can serve on `device` here; else why not."""
+        if not os.path.isfile(self._nano_file(device)):
+            return f"no model file {self._nano_file(device)}"
+        try:
+            import nano_cpp
+            return nano_cpp.available(device)
+        except Exception as e:  # noqa: BLE001
+            return f"{type(e).__name__}: {e}"
+
+    def _whisper_why_not(self, device: str) -> Optional[str]:
+        """None when Whisper can serve on `device` here (its engine being the image's: OpenVINO or PyTorch)."""
+        if self.engine == "openvino":
+            try:
+                import openvino as ov
+                if device == "gpu" and "GPU" not in ov.Core().available_devices:
+                    return "OpenVINO finds no GPU"
+                return None
+            except Exception as e:  # noqa: BLE001
+                return f"{type(e).__name__}: {e}"
+        if device == "gpu" and not torch.cuda.is_available():
+            return "no NVIDIA card answers"
+        return None
+
+    def choices(self) -> dict:
+        """What this image can serve on this machine: {"available": [{"model", "device"}, ...], "unavailable":
+        {"nano/gpu": why, ...}} - asked once (each answer loads a library), then kept."""
+        if self._choices is None:
+            available, unavailable = [], {}
+            for model, why_not in (("nano", self._nano_why_not), ("whisper", self._whisper_why_not)):
+                for device in ("gpu", "cpu"):
+                    why = why_not(device)
+                    if why is None:
+                        available.append({"model": model, "device": device})
+                    else:
+                        unavailable[f"{model}/{device}"] = why
+            self._choices = {"available": available, "unavailable": unavailable}
+        return self._choices
+
+    def _load_nano(self) -> bool:
+        """STT_MODEL=nano: Nano on transcribe.cpp loaded (True), or why not, said (False: Whisper serves). STT_DEVICE
+        unset: the card when Nano can run there, else the CPU."""
+        device = self.want_device if self.want_device in ("gpu", "cpu") else \
+            ("gpu" if self._nano_why_not("gpu") is None else "cpu")
+        try:
+            from nano_cpp import NanoCpp
+            self.ext = NanoCpp(self._nano_file(device), device, int(os.environ.get("STT_THREADS") or 0))
+            self.model_name = "nano"
+            return True
+        except Exception as e:  # noqa: BLE001 - no transcribe.cpp in the image, no file, no card: Whisper instead
+            print(f"⚠️ STT_MODEL=nano on the {device} but Nano cannot load ({type(e).__name__}: {e}); "
+                  f"Whisper serves instead", flush=True)
+            self.ext = None
+            return False
+
+    def set_engine(self, model: str, device: str) -> dict:
+        """Another model or device, asked while running (/admin/engine): the process starts again in its place with
+        the choice in its environment (_reexec), so what the first engine held - the card's memory and PyTorch's
+        context on it (~440 MiB, Cortex register #468) - goes with it. Not while audio is being transcribed, unless
+        the caller insists (`force`): a live stream would lose what it holds."""
+        model, device = str(model or "").strip().lower(), str(device or "").strip().lower()
+        if {"model": model, "device": device} not in self.choices()["available"]:
+            why = self.choices()["unavailable"].get(f"{model}/{device}") or "not a model and device of this service"
+            return {"ok": False, "error": f"{model} on the {device}: {why}", **self.state()}
+        now = self.state()
+        if (now["model"], now["on"]) == (model, device):
+            return {"ok": True, "restarting": False, **now}
+        os.environ.update(STT_MODEL=model, STT_DEVICE=device)
+        for k in ("STT_LEASE_UNTIL", "STT_LEASE_REASON", "STT_LEASE_BY"):
+            os.environ.pop(k, None)
+        threading.Thread(target=self._reexec, daemon=True).start()
+        print(f"🔀 engine: {now['model']} on the {now['on']} -> {model} on the {device}; the process starts again", flush=True)
+        return {"ok": True, "restarting": True, **now, "next": {"model": model, "device": device}}
+
+    def busy(self) -> bool:
+        """Whether audio is being transcribed, or a live stream sent some in the last 5 seconds (its buffer keeps
+        the last 30 s for as long as the sender stays connected: not a sign of work)."""
+        recent = time.time() - 5
+        return self.active_transcriptions > 0 or any(t.inflight or t.last_audio > recent
+                                                     for t in self.client_transcribers.values())
+
     async def initialize(self):
         """Load models and initialize components."""
+        if self.want_model == "nano" and self._load_nano():
+            # Nano is transcribe.cpp's: PyTorch's Whisper is not loaded and PyTorch opens nothing on the card; Silero
+            # VAD still runs on PyTorch, on the CPU
+            self.vad_model = silero_vad.load_silero_vad()
+            self.thread_pool = ThreadPoolExecutor(max_workers=self.max_workers)
+            print("✅ Models loaded successfully (Nano on transcribe.cpp)")
+            return
         if self.engine == "openvino" and self._load_openvino():
             # Whisper is OpenVINO's: PyTorch's is not loaded (3.7 GB of host memory on the CPU); Silero VAD still runs
             # on PyTorch
@@ -637,6 +749,8 @@ class STTServer:
             print("✅ Models loaded successfully (OpenVINO)")
             return
         print("🔄 Loading Whisper model...")
+        if self.device == "cpu" and not os.environ.get("STT_TORCH_THREADS"):
+            torch.set_num_threads(os.cpu_count() or 1)      # PyTorch's Whisper on a CPU: every core (see the import)
         
         # Load Whisper
         self.whisper_model = AutoModelForSpeechSeq2Seq.from_pretrained(
@@ -660,8 +774,8 @@ class STTServer:
     def _to_gpu(self) -> float:
         """Called with gpu_lock held: the released model back on the GPU; the seconds it took."""
         t = time.time()
-        if self.ov is not None:
-            self.ov.load()
+        if self.ext is not None:
+            self.ext.load()
         else:
             self.whisper_model.to(self.device)
         self.model_state = "loaded"
@@ -692,16 +806,16 @@ class STTServer:
         if not self.gpu_lock.acquire(timeout=60):
             return {"ok": False, "error": "a decode held the GPU for over 60 s", **self.state()}
         restart = False
-        if self.ov is not None:
+        if self.ext is not None:
             try:
-                if self.ov.device != "CPU" and self.model_state == "loaded":
-                    self.ov.unload()                 # the pipeline's memory, the card's included; compiled again on use
+                if self.ext.device != "CPU" and self.model_state == "loaded":
+                    self.ext.unload()                 # the pipeline's memory, the card's included; compiled again on use
                     self.model_state = "released"
                 self.lease = {"until": time.time() + minutes * 60, "reason": str(reason)[:100], "by": str(by)[:60]}
             finally:
                 self.gpu_lock.release()
             print(f"🎛️ GPU released for {self.lease['by'] or '?'} ({self.lease['reason'] or 'no reason'}), {minutes:g} min "
-                  f"(OpenVINO on {self.ov.device}: {'unloaded' if self.model_state == 'released' else 'nothing on a GPU'})", flush=True)
+                  f"({self.state()['engine']} on {self.ext.device}: {'unloaded' if self.model_state == 'released' else 'nothing on a GPU'})", flush=True)
             return {"ok": True, "freed_mib": 0, **self.state()}
         try:
             before = torch.cuda.memory_reserved() if self.device == "cuda" else 0
@@ -739,10 +853,15 @@ class STTServer:
 
     def state(self) -> dict:
         until = self.lease["until"]
-        return {"state": self.model_state, "device": f"openvino:{self.ov.device}" if self.ov is not None else self.device,
-                "engine": "openvino" if self.ov is not None else "torch",
+        engine = "torch" if self.ext is None else "transcribe.cpp" if self.model_name == "nano" else "openvino"
+        on = ("gpu" if self.device == "cuda" else "cpu") if self.ext is None else self.ext.device.lower()
+        return {"state": self.model_state, "device": f"{engine}:{self.ext.device}" if self.ext is not None else self.device,
+                "engine": engine,
+                # the model that serves and where ("gpu" | "cpu"), and what else this image can serve here (/admin/engine)
+                "model": self.model_name, "on": on, "choices": self.choices(),
                 "lease": {**self.lease, "until": until, "seconds_left": max(0, round(until - time.time())) if until else None},
-                "gpu_mib": torch.cuda.memory_reserved() // 2**20 if self.device == "cuda" else 0}
+                # PyTorch's own count: 0 for the other engines, which do not report theirs
+                "gpu_mib": torch.cuda.memory_reserved() // 2**20 if self.ext is None and self.device == "cuda" else 0}
 
     async def _lease_watch(self) -> None:
         """A lapsed lease brings the model back (a caller that died never leaves it away)."""
@@ -753,8 +872,9 @@ class STTServer:
                 await asyncio.get_event_loop().run_in_executor(None, self.load_gpu, "the lease lapsed")
 
     async def _admin_app(self, scope, receive, send) -> None:
-        """POST /admin/release {reason, minutes, by} · POST /admin/load · GET /admin/state. Only with the header
-        X-Admin-Secret = SPEECH_ADMIN_SECRET (the service's .env); unset, there are no admin routes."""
+        """POST /admin/release {reason, minutes, by} · POST /admin/load · GET /admin/state · POST /admin/engine {model,
+        device, force?}. Only with the header X-Admin-Secret = SPEECH_ADMIN_SECRET (the service's .env); unset, there
+        are no admin routes."""
         if scope["type"] == "lifespan":               # socket.io hands the lifespan to this app
             while True:
                 msg = await receive()
@@ -797,6 +917,11 @@ class STTServer:
                 None, self.release_gpu, body.get("reason", ""), body.get("minutes", 10), body.get("by", "")))
         if path == "/admin/load" and method == "POST":
             return await answer(200, await loop.run_in_executor(None, self.load_gpu, "asked"))
+        if path == "/admin/engine" and method == "POST":
+            if self.busy() and not body.get("force"):
+                return await answer(409, {"ok": False, "busy": True, "error": "audio is being transcribed", **self.state()})
+            out = await loop.run_in_executor(None, self.set_engine, body.get("model"), body.get("device"))
+            return await answer(200 if out.get("ok") else 400, out)
         return await answer(404, {"detail": "not found"})
 
     def _log_thread_usage(self, action: str, client_info: str = ""):
@@ -850,12 +975,12 @@ class STTServer:
                 )
                 return ""
 
-            if self.ov is not None:
-                # OpenVINO: the same greedy decode, the language detected; no token probabilities, so the first-token
+            if self.ext is not None:
+                # OpenVINO or Nano: the same greedy decode, the language detected; no token probabilities, so the first-token
                 # check below is not made (ov_whisper.py) - the RMS gate above and the blocklist below are
                 with self.gpu_lock:
                     self._on_gpu()
-                    text, _ = self.ov.decode(audio_segment.astype(np.float32), None, max_new_tokens=200)
+                    text, _ = self.ext.decode(audio_segment.astype(np.float32), None, max_new_tokens=200)
                 if text and duration_s < SHORT_AUDIO_DURATION_S and _normalize_for_blocklist(text) in HALLUCINATION_BLOCKLIST:
                     print(f"🚫 BLOCKLIST_REJECT text={text!r} dur={duration_s:.2f}s", flush=True)
                     return ""
@@ -1062,38 +1187,41 @@ class STTServer:
             # OpenVINO: the clip cut to its speech (Silero VAD, CLIP_SPEECH_PAD on each side) before Whisper sees it, the
             # times given back from the clip's start (lead): a 2 s question sent with 17 s of a quiet room after it came
             # back as the question repeated until the limit, at every temperature, and was rejected (Cortex register
-            # #789, 2026-12-04). The PyTorch engine decodes the clip as it is, as before.
+            # #789, 2026-12-04). The PyTorch engine decodes the clip as it is, as before. Nano's clips are cut the same
+            # way (one path for the engines that are not PyTorch's).
             lead, received = 0, pcm
-            if self.ov is not None:
+            if self.ext is not None:
                 pcm, lead = self._speech_only(pcm)
                 if pcm is None:
                     return {"text": "", "rejected": "silence"}
-            if self.ov is not None and prompt and self.ov.prompt_tokens(prompt) > CLIP_MAX_PROMPT_TOKENS:
-                raise ValueError(f"prompt is {self.ov.prompt_tokens(prompt)} tokens; at most {CLIP_MAX_PROMPT_TOKENS}")
+            if self.ext is not None and prompt and self.ext.prompt_tokens(prompt) > CLIP_MAX_PROMPT_TOKENS:
+                raise ValueError(f"prompt is {self.ext.prompt_tokens(prompt)} tokens; at most {CLIP_MAX_PROMPT_TOKENS}")
             for offset, piece in self._clip_pieces(pcm):
                 seconds = len(piece) / self.sample_rate
                 inputs = None
-                if self.ov is None:
+                if self.ext is None:
                     inputs = self.processor(piece, sampling_rate=self.sample_rate, return_tensors="pt",  # type: ignore
                                             return_attention_mask=words)
-                if language is None and allowed and self.ov is None:   # once, on the clip's first piece; the rest in that language
+                if language is None and allowed and self.ext is None:   # once, on the clip's first piece; the rest in that language
                     with self.gpu_lock:
                         self._on_gpu()
                         language = self._detect_among(inputs["input_features"].to(self.device, dtype=self.torch_dtype), allowed)
                     print(f"🌐 CLIP_LANGUAGE {language} among {allowed}", flush=True)
-                for temperature in CLIP_TEMPERATURES:
+                # an engine whose decode is the same at any temperature (Nano: nano_cpp.py) is asked once
+                sampling = self.ext is None or getattr(self.ext, "sampling", True)
+                for temperature in (CLIP_TEMPERATURES if sampling else CLIP_TEMPERATURES[:1]):
                     with self.gpu_lock:          # one decode on the GPU at a time (gpu_lock)
                         self._on_gpu()
-                        if self.ov is not None:
+                        if self.ext is not None:
                             # OpenVINO: each piece detected among `allowed` when no language is given (the pipeline
                             # does not report the one it chose, so the clip's first piece cannot fix it for the rest)
-                            text, piece_words = self.ov.decode(piece.astype(np.float32), language, temperature, prompt,
+                            text, piece_words = self.ext.decode(piece.astype(np.float32), language, temperature, prompt,
                                                                words=words, allowed=allowed)
                         else:
                             features = inputs["input_features"].to(self.device, dtype=self.torch_dtype)
                             mask = inputs["attention_mask"].to(self.device) if words else None
                             text = self._decode_piece(features, language, temperature, prompt, attention_mask=mask)
-                    if words and self.ov is None:
+                    if words and self.ext is None:
                         text, piece_words = text
                     raw = text.encode("utf-8")
                     ratio = len(raw) / max(1, len(zlib.compress(raw)))
@@ -1204,6 +1332,7 @@ class STTServer:
             self.pause = server_instance.silence_duration      # the silence that ends a segment
             self.min_speech = server_instance.min_speech_duration  # the shortest speech that is a segment
             self.inflight = 0                    # segments being transcribed (audio_end waits for them)
+            self.last_audio = 0.0                # when audio last arrived (STTServer.busy)
             self.levels: deque = deque(maxlen=LIVE_LEVEL_WINDOW)  # opt-in: recent packet RMS levels (dBFS)
             self.peaks: deque = deque(maxlen=LIVE_PEAK_WINDOW)    # the last packets' peaks (dBFS)
 
@@ -1245,6 +1374,7 @@ class STTServer:
             silently truncated any utterance longer than ~10 seconds.
             """
             self.audio_buffer.extend(samples)
+            self.last_audio = time.time()
 
             # Phase 1: drop already-processed audio.
             if self.last_processed_time > 0:
@@ -1403,7 +1533,7 @@ class STTServer:
     
     async def start(self):
         """Start the server."""
-        if not self.whisper_model and not self.ov:
+        if not self.whisper_model and not self.ext:
             await self.initialize()
         
         print(f"🟢 Server listening on {self.host}:{self.port}")
